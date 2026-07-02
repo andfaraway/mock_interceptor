@@ -1,71 +1,123 @@
 import 'package:dio/dio.dart';
 
 import 'dio_mock.dart';
+import 'dio_mock_cache_store.dart';
 
-class DioMockInterceptor extends Interceptor {
-  DioMockInterceptor(
+class MockInterceptor extends Interceptor {
+  MockInterceptor(
     List<DioMock> mocks, {
     this.enabled = false,
-  }) : _mocks = List.unmodifiable(mocks);
+    this.cacheStore,
+    bool? recordResponses,
+    this.replayCachedResponses = false,
+    List<DioMock> cacheableRequests = const [],
+    this.defaultMockDelay = defaultMockDelayDuration,
+  })  : recordResponses = recordResponses ?? cacheStore != null,
+        _cacheableRequests = List.unmodifiable(cacheableRequests),
+        _mocks = List.unmodifiable(mocks);
+
+  static const defaultMockDelayDuration = Duration(milliseconds: 500);
 
   final List<DioMock> _mocks;
   final bool enabled;
+  final DioMockCacheStore? cacheStore;
+  final bool recordResponses;
+  final bool replayCachedResponses;
+  final Duration defaultMockDelay;
+  final List<DioMock> _cacheableRequests;
 
   @override
   void onRequest(
     RequestOptions options,
     RequestInterceptorHandler handler,
-  ) {
-    if (!enabled || _mocks.isEmpty) {
-      handler.next(options);
-      return;
-    }
+  ) async {
+    if (enabled && _mocks.isNotEmpty) {
+      final mock = _findMock(options);
+      if (mock != null) {
+        final response = Response<Object?>(
+          data: mock.data,
+          requestOptions: options,
+          statusCode: mock.statusCode,
+          statusMessage: mock.statusMessage,
+          headers: mock.headers == null ? null : Headers.fromMap(mock.headers!),
+        );
 
-    final mock = _findMock(options);
-    if (mock == null) {
-      handler.next(options);
-      return;
-    }
+        Future<void> completeMock(Duration mockDelay) async {
+          final cancelError = options.cancelToken?.cancelError;
+          if (cancelError != null) {
+            handler.reject(cancelError);
+            return;
+          }
 
-    final response = Response<Object?>(
-      data: mock.data,
-      requestOptions: options,
-      statusCode: mock.statusCode,
-      statusMessage: mock.statusMessage,
-      headers: mock.headers == null ? null : Headers.fromMap(mock.headers!),
-    );
+          final exceptionType = mock.exceptionType;
+          if (exceptionType != null) {
+            handler.reject(
+              _createException(
+                exceptionType,
+                mock,
+                options,
+                response,
+                mockDelay,
+              ),
+            );
+            return;
+          }
 
-    void completeMock() {
-      final cancelError = options.cancelToken?.cancelError;
-      if (cancelError != null) {
-        handler.reject(cancelError);
+          await _writeCache(options, response);
+          handler.resolve(response);
+        }
+
+        final effectiveDelay = mock.delay ?? defaultMockDelay;
+        if (effectiveDelay > Duration.zero) {
+          final cancelToken = options.cancelToken;
+          if (cancelToken == null) {
+            Future<void>.delayed(effectiveDelay).then(
+              (_) => completeMock(effectiveDelay),
+            );
+          } else {
+            Future.any([
+              Future<void>.delayed(effectiveDelay),
+              cancelToken.whenCancel,
+            ]).then((_) => completeMock(effectiveDelay));
+          }
+          return;
+        }
+
+        await completeMock(effectiveDelay);
         return;
       }
+    }
 
-      final exceptionType = mock.exceptionType;
-      if (exceptionType != null) {
-        handler
-            .reject(_createException(exceptionType, mock, options, response));
+    if (replayCachedResponses) {
+      final cachedResponse = _readCache(options);
+      if (cachedResponse != null) {
+        handler.resolve(cachedResponse);
         return;
       }
-
-      handler.resolve(response);
     }
 
-    if (mock.delay != null) {
-      final cancelToken = options.cancelToken;
-      if (cancelToken == null) {
-        Future<void>.delayed(mock.delay!, completeMock);
-      } else {
-        Future.any([
-          Future<void>.delayed(mock.delay!),
-          cancelToken.whenCancel,
-        ]).then((_) => completeMock());
-      }
-      return;
-    }
+    handler.next(options);
+  }
 
-    completeMock();
+  @override
+  void onResponse(
+    Response response,
+    ResponseInterceptorHandler handler,
+  ) async {
+    await _writeCache(response.requestOptions, response);
+    handler.next(response);
+  }
+
+  @override
+  void onError(
+    DioException err,
+    ErrorInterceptorHandler handler,
+  ) async {
+    final response = err.response;
+    if (response != null) {
+      await _writeCache(response.requestOptions, response);
+    }
+    handler.next(err);
   }
 
   DioMock? _findMock(RequestOptions options) {
@@ -86,31 +138,75 @@ class DioMockInterceptor extends Interceptor {
     return null;
   }
 
+  Response<Object?>? _readCache(RequestOptions options) {
+    final store = cacheStore;
+    if (store == null || !_isCacheable(options)) {
+      return null;
+    }
+
+    try {
+      return store.read(options)?.toResponse(options);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _writeCache(
+    RequestOptions options,
+    Response response,
+  ) async {
+    final store = cacheStore;
+    if (!recordResponses || store == null || !_isCacheable(options)) {
+      return;
+    }
+
+    try {
+      await store.write(
+        options,
+        Response<Object?>(
+          data: response.data,
+          requestOptions: response.requestOptions,
+          statusCode: response.statusCode,
+          statusMessage: response.statusMessage,
+          headers: response.headers,
+        ),
+      );
+    } catch (_) {
+      return;
+    }
+  }
+
+  bool _isCacheable(RequestOptions options) {
+    return _cacheableRequests.isEmpty ||
+        _cacheableRequests.any((request) => request.matches(options));
+  }
+
   DioException _createException(
     DioExceptionType type,
     DioMock mock,
     RequestOptions options,
     Response<Object?> response,
+    Duration mockDelay,
   ) {
     switch (type) {
       case DioExceptionType.connectionTimeout:
         return DioException.connectionTimeout(
-          timeout: options.connectTimeout ?? mock.delay ?? Duration.zero,
+          timeout: options.connectTimeout ?? mockDelay,
           requestOptions: options,
         );
       case DioExceptionType.sendTimeout:
         return DioException.sendTimeout(
-          timeout: options.sendTimeout ?? mock.delay ?? Duration.zero,
+          timeout: options.sendTimeout ?? mockDelay,
           requestOptions: options,
         );
       case DioExceptionType.receiveTimeout:
         return DioException.receiveTimeout(
-          timeout: options.receiveTimeout ?? mock.delay ?? Duration.zero,
+          timeout: options.receiveTimeout ?? mockDelay,
           requestOptions: options,
         );
       case DioExceptionType.transformTimeout:
         return DioException.transformTimeout(
-          timeout: options.transformTimeout ?? mock.delay ?? Duration.zero,
+          timeout: options.transformTimeout ?? mockDelay,
           requestOptions: options,
         );
       case DioExceptionType.badCertificate:

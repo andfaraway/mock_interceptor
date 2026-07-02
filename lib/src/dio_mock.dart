@@ -59,6 +59,35 @@ class DioMock {
   final Duration? delay;
   final DioExceptionType? exceptionType;
 
+  DioMock copyWith({
+    String? method,
+    String? path,
+    Object? data,
+    bool clearData = false,
+    int? statusCode,
+    String? statusMessage,
+    bool clearStatusMessage = false,
+    Map<String, List<String>>? headers,
+    bool clearHeaders = false,
+    Duration? delay,
+    bool clearDelay = false,
+    DioExceptionType? exceptionType,
+    bool clearExceptionType = false,
+  }) {
+    return DioMock(
+      method: method ?? this.method,
+      path: path ?? this.path,
+      data: clearData ? null : data ?? this.data,
+      statusCode: statusCode ?? this.statusCode,
+      statusMessage:
+          clearStatusMessage ? null : statusMessage ?? this.statusMessage,
+      headers: clearHeaders ? null : headers ?? this.headers,
+      delay: clearDelay ? null : delay ?? this.delay,
+      exceptionType:
+          clearExceptionType ? null : exceptionType ?? this.exceptionType,
+    );
+  }
+
   bool get hasQuery => Uri.parse(path).hasQuery;
 
   bool matches(RequestOptions options) {
