@@ -1,4 +1,7 @@
 # Miscellaneous
+.DS_Store
+.idea/
+*.iml
 *.class
 *.lock
 *.log

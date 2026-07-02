@@ -1,0 +1,20 @@
+name: mock_interceptor
+description: A Dio interceptor for returning local mock responses before requests reach the network.
+version: 0.0.1
+homepage: https://github.com/andfaraway/mock_interceptor
+
+environment:
+  sdk: ^3.5.4
+  flutter: ">=1.17.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  dio: ^5.10.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
